@@ -28,14 +28,18 @@ use alvr_session::{
     H264Profile, OpenvrConfig, SessionConfig, SocketProtocol,
 };
 use alvr_sockets::{
-    PeerType, ProtoControlSocket, StreamSocketBuilder, CONTROL_PORT, KEEPALIVE_INTERVAL,
-    KEEPALIVE_TIMEOUT, WIRED_CLIENT_HOSTNAME,
+    PeerType, ProtoControlSocket, StreamSocketBuilder, StreamWriterCloseHandle, CONTROL_PORT,
+    KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, WIRED_CLIENT_HOSTNAME,
 };
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr},
     process::Command,
-    sync::{mpsc::RecvTimeoutError, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::RecvTimeoutError,
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -62,6 +66,20 @@ fn is_streaming(client_hostname: &str) -> bool {
         .client_list()
         .get(client_hostname)
         .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
+}
+
+// Non-blocking variant for the CoreAudio capture callback ONLY. The callback
+// runs on the HAL IO thread while CoreAudio holds its proxy mutex; a blocking
+// read here deadlocks against connection_pipeline, which holds the session
+// write lock across cpal device enumeration (which needs that HAL mutex).
+// On lock contention assume still-streaming: worst case one extra audio
+// buffer is sent, and a send error stops the capture anyway.
+fn is_streaming_nonblocking(client_hostname: &str) -> bool {
+    SESSION_MANAGER.try_read().is_none_or(|sm| {
+        sm.client_list()
+            .get(client_hostname)
+            .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
+    })
 }
 
 pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
@@ -321,15 +339,23 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 }
             };
 
-            #[cfg_attr(not(debug_assertions), expect(unused_variables))]
-            if let WiredConnectionStatus::NotReady(s) = status {
-                dbg_connection!("handshake_loop: Wired connection not ready: {s}");
-                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-                continue;
+            match status {
+                WiredConnectionStatus::Ready => {
+                    let client_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+                    wired_client_ips.insert(client_ip, WIRED_CLIENT_HOSTNAME.to_owned());
+                }
+                #[cfg_attr(not(debug_assertions), expect(unused_variables))]
+                WiredConnectionStatus::NotReady(s) => {
+                    dbg_connection!("handshake_loop: Wired connection not ready: {s}");
+                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                    continue;
+                }
+                // No USB device attached: fall through (no sleep, no continue) so
+                // manual IPs and local discovery still run in this same iteration.
+                WiredConnectionStatus::NoDevice => {
+                    dbg_connection!("handshake_loop: No wired devices found");
+                }
             }
-
-            let client_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-            wired_client_ips.insert(client_ip, WIRED_CLIENT_HOSTNAME.to_owned());
         }
 
         if !wired_client_ips.is_empty()
@@ -365,16 +391,20 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             manual_client_ips
         };
 
-        if !available_manual_client_ips.is_empty()
-            && try_connect(
+        if !available_manual_client_ips.is_empty() {
+            match try_connect(
                 Arc::clone(&ctx),
                 Arc::clone(&lifecycle_state),
                 available_manual_client_ips,
-            )
-            .is_ok()
-        {
-            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-            continue;
+            ) {
+                Ok(()) => {
+                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                    continue;
+                }
+                // Was silent: retry loops that fail here (e.g. EADDRINUSE from
+                // a lingering previous stream socket) looked like no retries.
+                Err(e) => warn!("Manual IP connection attempt failed: {e}"),
+            }
         }
 
         let discovery_config = SESSION_MANAGER
@@ -505,6 +535,37 @@ fn try_connect(
     }));
 
     Ok(())
+}
+
+// RAII cleanup for every exit path of connection_pipeline after the stream socket exists:
+// closes the stream writer fd and clears the global sender slots, so early `?` returns (e.g.
+// virtual microphone creation failing on macOS) can't leave a StreamSender in ConnectionContext
+// pinning the writer Arc and keeping the UDP port bound, which would make every subsequent
+// connect_to_client fail with EADDRINUSE until process restart.
+struct StreamCleanupGuard {
+    close_handle: StreamWriterCloseHandle,
+    ctx: Arc<ConnectionContext>,
+    armed: bool,
+}
+
+impl StreamCleanupGuard {
+    // Called by the normal teardown tail, which performs the same cleanup explicitly while the
+    // session lock is still held. Disarming prevents this guard's late drop (at function end,
+    // after the lock is released and threads are joined) from clobbering sender slots already
+    // installed by a subsequent connection.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StreamCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.close_handle.close();
+            *self.ctx.video_channel_sender.lock() = None;
+            *self.ctx.haptics_sender.lock() = None;
+        }
+    }
 }
 
 fn connection_pipeline(
@@ -864,6 +925,24 @@ fn connection_pipeline(
     let mut statics_receiver =
         stream_socket.subscribe_to_stream::<ClientStatistics>(STATISTICS, MAX_UNREAD_PACKETS);
 
+    // The socket itself is moved into stream_receive_thread; keep a handle so the teardown tail
+    // can drop the writer fd on every disconnect flavor, not only stream-recv errors.
+    let stream_writer_close_handle = stream_socket.writer_close_handle();
+
+    // Covers early `?` returns between here and the teardown tail (which disarms it).
+    let mut stream_cleanup_guard = StreamCleanupGuard {
+        close_handle: stream_writer_close_handle.clone(),
+        ctx: Arc::clone(&ctx),
+        armed: true,
+    };
+
+    // Lock-free exit signal for stream_receive_thread. Its loop must be able to observe a
+    // disconnect WITHOUT SESSION_MANAGER.read(): the next connection's bind-retry loop
+    // (connect_to_client) runs while holding the SESSION_MANAGER write lock and waits for this
+    // thread to drop the old receive fd, so gating the exit on is_streaming() alone would
+    // deadlock the retry window (fd held until read lock acquired, read lock blocked by retry).
+    let stream_disconnecting = Arc::new(AtomicBool::new(false));
+
     let (video_channel_sender, video_channel_receiver) =
         std::sync::mpsc::sync_channel(initial_settings.connection.max_queued_server_video_frames);
     *ctx.video_channel_sender.lock() = Some(video_channel_sender);
@@ -872,6 +951,7 @@ fn connection_pipeline(
     let video_send_thread = thread::spawn({
         let client_hostname = client_hostname.clone();
         move || {
+            let mut send_error_count = 0_usize;
             while is_streaming(&client_hostname) {
                 let VideoPacket { header, payload } =
                     match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
@@ -885,7 +965,19 @@ fn connection_pipeline(
                 buffer
                     .get_range_mut(0, payload.len())
                     .copy_from_slice(&payload);
-                video_sender.send(buffer).ok();
+                if let Err(e) = video_sender.send(buffer) {
+                    // Only report errors while not shutting down; log the first error and
+                    // then every 100th to avoid log spam.
+                    if is_streaming(&client_hostname) {
+                        if send_error_count % 100 == 0 {
+                            warn!(
+                                "Failed to send video packet (error count: {}): {e:?}",
+                                send_error_count + 1
+                            );
+                        }
+                        send_error_count += 1;
+                    }
+                }
             }
         }
     });
@@ -943,7 +1035,8 @@ fn connection_pipeline(
                     if let Err(e) = alvr_audio::record_audio_blocking(
                         Arc::new({
                             let client_hostname = client_hostname.clone();
-                            move || is_streaming(&client_hostname)
+                            // Must not block: runs on the CoreAudio HAL IO thread.
+                            move || is_streaming_nonblocking(&client_hostname)
                         }),
                         game_audio_sender.clone(),
                         &device,
@@ -1054,10 +1147,16 @@ fn connection_pipeline(
                 let data = match statics_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(stats) => stats,
                     Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(ConnectionError::Other(_)) => return,
+                    Err(ConnectionError::Other(e)) => {
+                        // Same as the tracking loop: survive headset sleep so
+                        // statistics resume on wake instead of dying forever.
+                        warn!("Statistics receive error (retrying): {e}");
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
                 };
                 let Ok(client_stats) = data.get_header() else {
-                    return;
+                    continue;
                 };
 
                 if let Some(stats) = &mut *ctx.statistics_manager.write() {
@@ -1352,21 +1451,30 @@ fn connection_pipeline(
 
     let stream_receive_thread = thread::spawn({
         let disconnect_notif = Arc::clone(&disconnect_notif);
+        let disconnecting = Arc::clone(&stream_disconnecting);
         let client_hostname = client_hostname.clone();
         move || {
-            while is_streaming(&client_hostname) {
+            // The flag check MUST come first (short-circuit): during teardown the next
+            // connection may hold the SESSION_MANAGER write lock across its bind-retry loop,
+            // so is_streaming() would block and keep this thread's receive fd (a dup of the
+            // bound stream port) alive for the whole retry window.
+            while !disconnecting.load(Ordering::Relaxed) && is_streaming(&client_hostname) {
                 match stream_socket.recv() {
                     Ok(()) => (),
                     Err(ConnectionError::TryAgain(_)) => continue,
                     Err(e) => {
                         info!("Client disconnected. Cause: {e}");
 
-                        disconnect_notif.notify_one();
-
-                        return;
+                        break;
                     }
                 }
             }
+
+            // Drop the writer fd on every exit path (hard error and graceful loop exit), so
+            // stale StreamSender clones can't keep the port bound and break the next re-dial.
+            stream_socket.close_writer();
+
+            disconnect_notif.notify_one();
         }
     });
 
@@ -1426,6 +1534,19 @@ fn connection_pipeline(
     *ctx.video_channel_sender.lock() = None;
     *ctx.haptics_sender.lock() = None;
 
+    // Release stream_receive_thread without it needing SESSION_MANAGER (see flag declaration),
+    // so its receive fd drops within one recv timeout even while the next connection's
+    // bind-retry loop holds the session write lock.
+    stream_disconnecting.store(true, Ordering::Relaxed);
+
+    // Drop the stream writer fd right away, so control-timeout/keepalive/lifecycle disconnects
+    // (which never hit the stream thread's error branch) also free the port for the re-dial.
+    stream_writer_close_handle.close();
+
+    // This tail performs the guard's cleanup explicitly (and at the right time, under the
+    // session lock); disarm it so its drop at function end can't race a new connection.
+    stream_cleanup_guard.disarm();
+
     *ctx.video_recording_file.lock() = None;
 
     session_manager_lock.update_client_list(
@@ -1459,15 +1580,26 @@ fn connection_pipeline(
 
     // Ensure shutdown of threads
     dbg_connection!("connection_pipeline: Shutdown threads");
+
+    // Drop the pipeline's clone of the control socket sender now, so the control
+    // socket closes as soon as the worker threads holding the other clones exit,
+    // instead of when this function returns.
+    drop(control_sender);
+
+    // Join the socket-owning threads first: stream_receive_thread owns the
+    // StreamSocket, whose UDP writer is pinned via Arc by every StreamSender clone.
+    // The audio threads may lag up to one capture poll interval behind the
+    // disconnect, and joining them first would keep the old socket alive while the
+    // client re-dials, stalling the next stream handshake.
+    control_receive_thread.join().ok();
+    stream_receive_thread.join().ok();
     video_send_thread.join().ok();
-    game_audio_thread.join().ok();
-    microphone_thread.join().ok();
     tracking_receive_thread.join().ok();
     statistics_thread.join().ok();
     real_time_update_thread.join().ok();
-    control_receive_thread.join().ok();
-    stream_receive_thread.join().ok();
     keepalive_thread.join().ok();
+    game_audio_thread.join().ok();
+    microphone_thread.join().ok();
     lifecycle_check_thread.join().ok();
 
     ctx.events_sender

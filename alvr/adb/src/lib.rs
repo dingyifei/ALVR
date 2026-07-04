@@ -11,6 +11,9 @@ use std::collections::HashSet;
 pub enum WiredConnectionStatus {
     Ready,
     NotReady(String),
+    // No USB device attached at all; unlike NotReady, this should not block other
+    // connection methods (manual IPs, local discovery) from being tried.
+    NoDevice,
 }
 
 pub struct WiredConnection {
@@ -39,9 +42,7 @@ impl WiredConnection {
             .filter_map(|d| d.serial)
             .find(|s| !s.starts_with("127.0.0.1"))
         else {
-            return Ok(WiredConnectionStatus::NotReady(
-                "No wired devices found".to_owned(),
-            ));
+            return Ok(WiredConnectionStatus::NoDevice);
         };
 
         let ports = HashSet::from([control_port, stream_port]);

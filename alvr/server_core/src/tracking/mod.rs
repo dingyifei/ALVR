@@ -354,10 +354,17 @@ pub fn tracking_loop(
         let data = match tracking_receiver.recv(STREAMING_RECV_TIMEOUT) {
             Ok(tracking) => tracking,
             Err(ConnectionError::TryAgain(_)) => continue,
-            Err(ConnectionError::Other(_)) => return,
+            Err(ConnectionError::Other(e)) => {
+                // The client stops sending while the headset sleeps; a socket
+                // error here must not kill the thread or tracking never
+                // recovers on wake. Back off briefly to avoid a hot spin.
+                alvr_common::warn!("Tracking receive error (retrying): {e}");
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
         };
         let Ok(mut tracking) = data.get_header() else {
-            return;
+            continue;
         };
 
         let timestamp = tracking.target_timestamp;

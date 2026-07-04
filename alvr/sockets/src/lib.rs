@@ -2,10 +2,11 @@ mod backend;
 mod control_socket;
 mod stream_socket;
 
-use alvr_common::{anyhow::Result, info};
+use alvr_common::{anyhow::Result, info, warn};
 use alvr_session::{DscpTos, SocketBufferSize};
 use socket2::Socket;
 use std::{
+    io,
     net::{IpAddr, Ipv4Addr},
     time::Duration,
 };
@@ -25,6 +26,55 @@ pub const MDNS_DEVICE_ID_KEY: &str = "device_id";
 
 pub const WIRED_CLIENT_HOSTNAME: &str = "client.wired";
 
+// Finite fallback sizes for SocketBufferSize::Maximum. Some platforms (e.g. macOS) reject
+// sizes above their limit (kern.ipc.maxsockbuf) with EINVAL instead of clamping, which would
+// leave the buffer at the small default. Retry with halved sizes until one is accepted.
+const MAXIMUM_BUFFER_SIZE_ATTEMPTS: &[usize] = &[
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+    512 * 1024,
+    256 * 1024,
+    128 * 1024,
+];
+
+fn set_buffer_size(
+    direction: &str,
+    buffer_bytes: SocketBufferSize,
+    set_size: impl Fn(usize) -> io::Result<()>,
+    get_size: impl Fn() -> io::Result<usize>,
+) -> Result<()> {
+    let attempts: &[usize] = match buffer_bytes {
+        SocketBufferSize::Default => return Ok(()),
+        SocketBufferSize::Maximum => MAXIMUM_BUFFER_SIZE_ATTEMPTS,
+        SocketBufferSize::Custom(size) => &[size as usize],
+    };
+
+    for &size in attempts {
+        match set_size(size) {
+            Ok(()) => {
+                // Note: the actual size may differ from the requested one (e.g. doubled on Linux)
+                info!(
+                    "Set socket {direction} buffer succeeded: requested: {size}B, actual: {}B",
+                    get_size()?
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                warn!("Error setting socket {direction} buffer to {size}B: {e}");
+            }
+        }
+    }
+
+    warn!(
+        "Failed to set socket {direction} buffer, still at {}B",
+        get_size()?
+    );
+
+    Ok(())
+}
+
 fn set_socket_buffers(
     socket: &socket2::Socket,
     send_buffer_bytes: SocketBufferSize,
@@ -36,43 +86,19 @@ fn set_socket_buffers(
         socket.recv_buffer_size()?
     );
 
-    {
-        let maybe_size = match send_buffer_bytes {
-            SocketBufferSize::Default => None,
-            SocketBufferSize::Maximum => Some(u32::MAX),
-            SocketBufferSize::Custom(size) => Some(size),
-        };
+    set_buffer_size(
+        "send",
+        send_buffer_bytes,
+        |size| socket.set_send_buffer_size(size),
+        || socket.send_buffer_size(),
+    )?;
 
-        if let Some(size) = maybe_size {
-            if let Err(e) = socket.set_send_buffer_size(size as usize) {
-                info!("Error setting socket send buffer: {e}");
-            } else {
-                info!(
-                    "Set socket send buffer succeeded: {}",
-                    socket.send_buffer_size()?
-                );
-            }
-        }
-    }
-
-    {
-        let maybe_size = match recv_buffer_bytes {
-            SocketBufferSize::Default => None,
-            SocketBufferSize::Maximum => Some(u32::MAX),
-            SocketBufferSize::Custom(size) => Some(size),
-        };
-
-        if let Some(size) = maybe_size {
-            if let Err(e) = socket.set_recv_buffer_size(size as usize) {
-                info!("Error setting socket recv buffer: {e}");
-            } else {
-                info!(
-                    "Set socket recv buffer succeeded: {}",
-                    socket.recv_buffer_size()?
-                );
-            }
-        }
-    }
+    set_buffer_size(
+        "recv",
+        recv_buffer_bytes,
+        |size| socket.set_recv_buffer_size(size),
+        || socket.recv_buffer_size(),
+    )?;
 
     Ok(())
 }

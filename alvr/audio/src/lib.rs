@@ -358,7 +358,13 @@ pub fn record_audio_blocking(
                 if is_running() {
                     let mut buffer = sender.get_buffer(&()).unwrap();
                     buffer.get_range_mut(0, data.len()).copy_from_slice(&data);
-                    sender.send(buffer).ok();
+                    // A send error means the socket is gone; stop capturing so this
+                    // callback (and its StreamSender clone pinning the shared UDP
+                    // socket) is dropped promptly instead of waiting for
+                    // is_running() to flip.
+                    if let Err(e) = sender.send(buffer) {
+                        *state.lock() = AudioRecordState::Err(Some(e));
+                    }
                 } else {
                     *state.lock() = AudioRecordState::ShouldStop;
                 }
@@ -379,8 +385,11 @@ pub fn record_audio_blocking(
     let mut res = stream.play().to_any();
 
     if res.is_ok() {
+        // 50ms: this loop gates how long the stream (and its StreamSender's
+        // Arc on the shared UDP socket) outlives a disconnect. At 500ms the
+        // old socket regularly collided with the reconnect's bind (EADDRINUSE).
         while matches!(*state.lock(), AudioRecordState::Recording) && is_running() {
-            thread::sleep(Duration::from_millis(500))
+            thread::sleep(Duration::from_millis(50))
         }
 
         if let AudioRecordState::Err(e) = &mut *state.lock() {

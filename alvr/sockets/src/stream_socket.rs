@@ -18,18 +18,23 @@
 
 use crate::backend::{tcp, udp, SocketReader, SocketWriter};
 use alvr_common::{
-    anyhow::Result, debug, parking_lot::Mutex, AnyhowToCon, ConResult, HandleTryAgain, ToCon,
+    anyhow::{bail, Result},
+    debug,
+    parking_lot::Mutex,
+    warn, AnyhowToCon, ConResult, HandleTryAgain, ToCon,
 };
 use alvr_session::{DscpTos, SocketBufferSize, SocketProtocol};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
+    io,
     marker::PhantomData,
     mem,
     net::{IpAddr, TcpListener, UdpSocket},
     sync::{mpsc, Arc},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 const SHARD_PREFIX_SIZE: usize = mem::size_of::<u32>() // packet length - field itself (4 bytes)
@@ -86,7 +91,9 @@ impl<H> Buffer<H> {
 
 #[derive(Clone)]
 pub struct StreamSender<H> {
-    inner: Arc<Mutex<Box<dyn SocketWriter>>>,
+    // Note: the writer is Option so that it can be dropped (closing the socket fd) even while
+    // stale StreamSender clones are still alive.
+    inner: Arc<Mutex<Option<Box<dyn SocketWriter>>>>,
     stream_id: u16,
     max_packet_size: usize,
     // if the packet index overflows the worst that happens is a false positive packet loss
@@ -125,7 +132,11 @@ impl<H> StreamSender<H> {
             sub_buffer[10..14].copy_from_slice(&(shards_count as u32).to_be_bytes());
             sub_buffer[14..18].copy_from_slice(&(idx as u32).to_be_bytes());
 
-            self.inner.lock().send(&sub_buffer[..packet_length])?;
+            if let Some(socket) = &mut *self.inner.lock() {
+                socket.send(&sub_buffer[..packet_length])?;
+            } else {
+                bail!("Stream writer socket has been closed");
+            }
         }
 
         self.next_packet_index += 1;
@@ -319,7 +330,7 @@ impl StreamSocketBuilder {
             // +4 is a workaround to retain compatibilty with old protocol
             // todo: remove +4
             max_packet_size: max_packet_size + 4,
-            send_socket: Arc::new(Mutex::new(send_socket)),
+            send_socket: Arc::new(Mutex::new(Some(send_socket))),
             receive_socket,
             shard_recv_state: None,
             stream_recv_components: HashMap::new(),
@@ -340,8 +351,32 @@ impl StreamSocketBuilder {
         let (send_socket, receive_socket): (Box<dyn SocketWriter>, Box<dyn SocketReader>) =
             match protocol {
                 SocketProtocol::Udp => {
-                    let socket =
-                        udp::bind(port, dscp, send_buffer_bytes, recv_buffer_bytes).to_con()?;
+                    // The previous connection's writer socket may still be open for a short
+                    // while (e.g. lingering StreamSender clones); retry the bind for a bounded
+                    // time instead of failing immediately with EADDRINUSE.
+                    let bind_deadline = Instant::now() + Duration::from_secs(3);
+                    let mut logged_addr_in_use = false;
+                    let socket = loop {
+                        match udp::bind(port, dscp, send_buffer_bytes, recv_buffer_bytes) {
+                            Ok(socket) => break socket,
+                            Err(e)
+                                if e.downcast_ref::<io::Error>()
+                                    .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
+                                    && Instant::now() < bind_deadline =>
+                            {
+                                if !logged_addr_in_use {
+                                    warn!(
+                                        "UDP port {port} is still bound by the previous \
+                                        connection's stream socket, retrying bind: {e}"
+                                    );
+                                    logged_addr_in_use = true;
+                                }
+
+                                thread::sleep(Duration::from_millis(250));
+                            }
+                            Err(e) => return Err(e).to_con(),
+                        }
+                    };
                     let (send_socket, receive_socket) =
                         udp::connect(&socket, client_ip, port, timeout).to_con()?;
 
@@ -364,7 +399,7 @@ impl StreamSocketBuilder {
             // +4 is a workaround to retain compatibilty with old protocol
             // todo: remove +4
             max_packet_size: max_packet_size + 4,
-            send_socket: Arc::new(Mutex::new(send_socket)),
+            send_socket: Arc::new(Mutex::new(Some(send_socket))),
             receive_socket,
             shard_recv_state: None,
             stream_recv_components: HashMap::new(),
@@ -397,11 +432,26 @@ struct StreamRecvComponents {
     discarded_shards_sink: InProgressPacket,
 }
 
+/// Handle for dropping the shared writer socket from outside `StreamSocket`, even after the
+/// socket itself has been moved into another thread.
+#[derive(Clone)]
+pub struct StreamWriterCloseHandle {
+    send_socket: Arc<Mutex<Option<Box<dyn SocketWriter>>>>,
+}
+
+impl StreamWriterCloseHandle {
+    /// Drop the writer socket (closing its file descriptor) even if StreamSender clones are
+    /// still alive. Subsequent sends will fail.
+    pub fn close(&self) {
+        self.send_socket.lock().take();
+    }
+}
+
 // Note: used buffers don't *have* to be split by stream ID, but doing so improves memory usage
 // todo: impose cap on number of created buffers to avoid OOM crashes
 pub struct StreamSocket {
     max_packet_size: usize,
-    send_socket: Arc<Mutex<Box<dyn SocketWriter>>>,
+    send_socket: Arc<Mutex<Option<Box<dyn SocketWriter>>>>,
     receive_socket: Box<dyn SocketReader>,
     shard_recv_state: Option<RecvState>,
     stream_recv_components: HashMap<u16, StreamRecvComponents>,
@@ -416,6 +466,18 @@ impl StreamSocket {
             next_packet_index: 0,
             used_buffers: vec![],
             _phantom: PhantomData,
+        }
+    }
+
+    /// Drop the writer socket (closing its file descriptor) even if StreamSender clones are
+    /// still alive. Subsequent sends will fail.
+    pub fn close_writer(&self) {
+        self.send_socket.lock().take();
+    }
+
+    pub fn writer_close_handle(&self) -> StreamWriterCloseHandle {
+        StreamWriterCloseHandle {
+            send_socket: Arc::clone(&self.send_socket),
         }
     }
 
