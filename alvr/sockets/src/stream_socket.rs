@@ -439,11 +439,25 @@ pub struct StreamWriterCloseHandle {
     send_socket: Arc<Mutex<Option<Box<dyn SocketWriter>>>>,
 }
 
+/// Upper bound on how long `close`/`close_writer` may wait for the send mutex. Callers hold
+/// the SESSION_MANAGER write lock across this, so it must never block indefinitely: a stalled
+/// TCP (wired) sender parked inside `write_all` holds the shard mutex until the write errors
+/// out (minutes), and blocking on it here would freeze every session-lock waiter behind it.
+const CLOSE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+
 impl StreamWriterCloseHandle {
     /// Drop the writer socket (closing its file descriptor) even if StreamSender clones are
     /// still alive. Subsequent sends will fail.
+    ///
+    /// Bounded: if the send mutex is held by a stalled sender past `CLOSE_LOCK_TIMEOUT`, give up
+    /// the take instead of blocking the session lock. The writer then drops normally once the
+    /// StreamSender clones drop after the stream threads join (past the lock release).
     pub fn close(&self) {
-        self.send_socket.lock().take();
+        if let Some(mut socket) = self.send_socket.try_lock_for(CLOSE_LOCK_TIMEOUT) {
+            socket.take();
+        } else {
+            warn!("Stream writer close timed out on send lock; deferring to sender drop");
+        }
     }
 }
 
@@ -470,9 +484,13 @@ impl StreamSocket {
     }
 
     /// Drop the writer socket (closing its file descriptor) even if StreamSender clones are
-    /// still alive. Subsequent sends will fail.
+    /// still alive. Subsequent sends will fail. Bounded like [`StreamWriterCloseHandle::close`].
     pub fn close_writer(&self) {
-        self.send_socket.lock().take();
+        if let Some(mut socket) = self.send_socket.try_lock_for(CLOSE_LOCK_TIMEOUT) {
+            socket.take();
+        } else {
+            warn!("Stream writer close timed out on send lock; deferring to sender drop");
+        }
     }
 
     pub fn writer_close_handle(&self) -> StreamWriterCloseHandle {

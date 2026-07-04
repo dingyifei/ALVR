@@ -74,6 +74,9 @@ fn is_streaming(client_hostname: &str) -> bool {
 // write lock across cpal device enumeration (which needs that HAL mutex).
 // On lock contention assume still-streaming: worst case one extra audio
 // buffer is sent, and a send error stops the capture anyway.
+// Only called from the record_audio_blocking closure, which is itself
+// cfg(not(target_os = "linux")); match that so Linux builds don't warn.
+#[cfg(not(target_os = "linux"))]
 fn is_streaming_nonblocking(client_hostname: &str) -> bool {
     SESSION_MANAGER.try_read().is_none_or(|sm| {
         sm.client_list()
@@ -401,9 +404,17 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                     thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                     continue;
                 }
-                // Was silent: retry loops that fail here (e.g. EADDRINUSE from
-                // a lingering previous stream socket) looked like no retries.
-                Err(e) => warn!("Manual IP connection attempt failed: {e}"),
+                // Routine when a manual-IP headset is off/asleep/out of the app:
+                // connect_timeout maps to TryAgain and fires every ~2s, so keep it
+                // at debug rather than warning indefinitely.
+                Err(ConnectionError::TryAgain(e)) => {
+                    dbg_connection!("Manual IP connection not ready (retrying): {e}")
+                }
+                // Was silent: genuine failures here (e.g. ECONNREFUSED while the
+                // client app restarts) looked like no retries. Keep them visible.
+                Err(ConnectionError::Other(e)) => {
+                    warn!("Manual IP connection attempt failed: {e}")
+                }
             }
         }
 
