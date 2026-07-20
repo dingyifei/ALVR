@@ -3,6 +3,7 @@ use crate::{
     interaction::{self, InteractionContext, InteractionSourcesConfig},
 };
 use alvr_client_core::{
+    frame_pacing::{client_monotonic_now_ns, AcquireDeadlineController},
     video_decoder::{self, VideoDecoderConfig, VideoDecoderSource},
     ClientCoreContext,
 };
@@ -16,7 +17,11 @@ use alvr_common::{
 use alvr_graphics::{
     compute_target_view_resolution, GraphicsContext, StreamRenderer, StreamViewParams,
 };
-use alvr_packets::{FaceData, RealTimeConfig, StreamConfig};
+use alvr_packets::{
+    FaceData, OxrsysFramePacingFrameFeedback, RealTimeConfig, StreamConfig,
+    OXRSYS_FRAME_FEEDBACK_FLAG_FRESH, OXRSYS_FRAME_FEEDBACK_FLAG_SLACK_VALID,
+    OXRSYS_FRAME_PACING_VERSION_1,
+};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
     FoveatedEncodingConfig, MediacodecProperty, PassthroughMode, UpscalingConfig,
@@ -49,6 +54,7 @@ pub struct ParsedStreamConfig {
     pub buffering_history_weight: f32,
     pub decoder_options: Vec<(String, MediacodecProperty)>,
     pub interaction_sources: InteractionSourcesConfig,
+    pub oxrsys_frame_pacing_version: u16,
 }
 
 impl ParsedStreamConfig {
@@ -83,8 +89,21 @@ impl ParsedStreamConfig {
             buffering_history_weight: config.settings.video.buffering_history_weight,
             decoder_options: config.settings.video.mediacodec_extra_options.clone(),
             interaction_sources: InteractionSourcesConfig::new(config),
+            oxrsys_frame_pacing_version: config.negotiated_config.oxrsys_frame_pacing_version,
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PresentedPacingFrame {
+    valid: bool,
+    frame_timestamp_ns: u64,
+    decode_complete_time_ns: u64,
+    acquire_time_ns: u64,
+    display_target_time_ns: u64,
+    acquire_slack_ns: i64,
+    acquire_slack_valid: bool,
+    times_displayed: u32,
 }
 
 pub struct StreamContext {
@@ -102,6 +121,9 @@ pub struct StreamContext {
     renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
     use_custom_reprojection: bool,
+    acquire_deadline: AcquireDeadlineController,
+    frame_loop_start_ns: u64,
+    presented_pacing_frame: PresentedPacingFrame,
 }
 
 impl StreamContext {
@@ -224,6 +246,8 @@ impl StreamContext {
             xr::ReferenceSpaceType::VIEW,
         ));
 
+        let display_period_ns =
+            Duration::from_secs_f32(1.0 / config.refresh_rate_hint).as_nanos() as u64;
         let mut this = StreamContext {
             core_context: core_ctx,
             xr_session,
@@ -239,6 +263,9 @@ impl StreamContext {
             renderer,
             decoder: None,
             use_custom_reprojection: platform.is_yvr(),
+            acquire_deadline: AcquireDeadlineController::new(display_period_ns),
+            frame_loop_start_ns: 0,
+            presented_pacing_frame: PresentedPacingFrame::default(),
         };
 
         this.update_reference_space();
@@ -338,17 +365,92 @@ impl StreamContext {
         &mut self,
         frame_interval: Duration,
         vsync_time: Duration,
+        pacing_display_time_ns: Option<u64>,
     ) -> (ProjectionLayerBuilder, Duration) {
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
+        let display_period_ns = frame_interval.as_nanos() as u64;
+        let pacing_enabled = self.config.oxrsys_frame_pacing_version
+            == OXRSYS_FRAME_PACING_VERSION_1
+            && pacing_display_time_ns.is_some();
+        self.frame_loop_start_ns = pacing_enabled
+            .then(client_monotonic_now_ns)
+            .unwrap_or_default();
+        let acquire_deadline_ns = self.acquire_deadline.deadline_ns(self.frame_loop_start_ns);
+
         let frame_poll_deadline = Instant::now()
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
         let mut frame_result = None;
         if let Some((_, source)) = &mut self.decoder {
-            while frame_result.is_none() && Instant::now() < frame_poll_deadline {
-                frame_result = source.get_frame();
-                thread::sleep(Duration::from_micros(500));
+            if let Some(display_time_ns) = pacing_enabled.then_some(pacing_display_time_ns.unwrap())
+            {
+                let core_context = Arc::clone(&self.core_context);
+                frame_result =
+                    source.get_frame_for_display(display_time_ns, display_period_ns, |timestamp| {
+                        core_context
+                            .frame_pacing_metadata(timestamp)
+                            .map(|metadata| metadata.display_target_time_ns)
+                            .filter(|target| *target != 0)
+                    });
+                while frame_result.is_none()
+                    && self.presented_pacing_frame.valid
+                    && client_monotonic_now_ns() < acquire_deadline_ns
+                {
+                    thread::sleep(Duration::from_micros(500));
+                    let core_context = Arc::clone(&self.core_context);
+                    frame_result = source.get_frame_for_display(
+                        display_time_ns,
+                        display_period_ns,
+                        |timestamp| {
+                            core_context
+                                .frame_pacing_metadata(timestamp)
+                                .map(|metadata| metadata.display_target_time_ns)
+                                .filter(|target| *target != 0)
+                        },
+                    );
+                }
+            } else {
+                while frame_result.is_none() && Instant::now() < frame_poll_deadline {
+                    frame_result = source.get_frame();
+                    thread::sleep(Duration::from_micros(500));
+                }
+            }
+        }
+
+        if pacing_enabled {
+            let display_time_ns = pacing_display_time_ns.unwrap();
+            if let Some((timestamp, _)) = frame_result {
+                let metadata = self
+                    .core_context
+                    .frame_pacing_metadata(timestamp)
+                    .unwrap_or_default();
+                let acquire_time_ns = client_monotonic_now_ns();
+                let (acquire_slack_ns, acquire_slack_valid) =
+                    self.acquire_deadline.complete_acquire(
+                        metadata.decode_complete_time_ns,
+                        metadata.display_target_time_ns,
+                        acquire_deadline_ns,
+                        display_time_ns,
+                        display_period_ns,
+                    );
+                self.presented_pacing_frame = PresentedPacingFrame {
+                    valid: true,
+                    frame_timestamp_ns: timestamp.as_nanos() as u64,
+                    decode_complete_time_ns: metadata.decode_complete_time_ns,
+                    acquire_time_ns,
+                    display_target_time_ns: metadata.display_target_time_ns,
+                    acquire_slack_ns,
+                    acquire_slack_valid,
+                    times_displayed: 1,
+                };
+            } else if self.presented_pacing_frame.valid {
+                self.acquire_deadline
+                    .record_missed_slot(acquire_deadline_ns, display_time_ns);
+                self.presented_pacing_frame.times_displayed = self
+                    .presented_pacing_frame
+                    .times_displayed
+                    .saturating_add(1);
             }
         }
 
@@ -502,6 +604,47 @@ impl StreamContext {
         );
 
         (layer, openxr_display_time)
+    }
+
+    pub fn report_frame_presented(
+        &mut self,
+        predicted_display_time_ns: Option<u64>,
+        display_period_ns: u64,
+    ) {
+        let Some(predicted_display_time_ns) = predicted_display_time_ns else {
+            return;
+        };
+        if self.config.oxrsys_frame_pacing_version != OXRSYS_FRAME_PACING_VERSION_1
+            || !self.presented_pacing_frame.valid
+        {
+            return;
+        }
+
+        let frame_elapsed_ns = client_monotonic_now_ns().saturating_sub(self.frame_loop_start_ns);
+        self.acquire_deadline
+            .update_after_submit(frame_elapsed_ns, display_period_ns);
+
+        let frame = self.presented_pacing_frame;
+        let mut flags = 0;
+        if frame.times_displayed == 1 {
+            flags |= OXRSYS_FRAME_FEEDBACK_FLAG_FRESH;
+        }
+        if frame.acquire_slack_valid {
+            flags |= OXRSYS_FRAME_FEEDBACK_FLAG_SLACK_VALID;
+        }
+        self.core_context
+            .report_frame_pacing_feedback(OxrsysFramePacingFrameFeedback {
+                session_epoch: 0,
+                feedback_sequence: 0,
+                frame_timestamp_ns: frame.frame_timestamp_ns,
+                decode_complete_time_ns: frame.decode_complete_time_ns,
+                acquire_time_ns: frame.acquire_time_ns,
+                display_target_time_ns: frame.display_target_time_ns,
+                predicted_display_time_ns,
+                acquire_slack_ns: frame.acquire_slack_ns,
+                times_displayed: frame.times_displayed,
+                flags,
+            });
     }
 }
 

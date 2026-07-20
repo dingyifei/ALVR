@@ -23,6 +23,76 @@ pub const AUDIO: u16 = 2;
 pub const VIDEO: u16 = 3;
 pub const STATISTICS: u16 = 4;
 
+// OXRSys frame-pacing extension streams. These are negotiated independently from the base ALVR
+// protocol so v20 clients and servers never subscribe to them.
+pub const OXRSYS_FRAME_PACING_TIMESYNC: u16 = 5;
+pub const OXRSYS_FRAME_PACING_DISPLAY_TIMING: u16 = 6;
+pub const OXRSYS_FRAME_PACING_FRAME_TARGET: u16 = 7;
+pub const OXRSYS_FRAME_PACING_FRAME_FEEDBACK: u16 = 8;
+
+pub const OXRSYS_FRAME_PACING_VERSION_1: u16 = 1;
+pub const OXRSYS_FRAME_FEEDBACK_FLAG_FRESH: u32 = 0x0001;
+pub const OXRSYS_FRAME_FEEDBACK_FLAG_SLACK_VALID: u32 = 0x0002;
+
+// All pacing packet timestamps are nanoseconds. Client timestamps use the explicit monotonic clock
+// mapping maintained by client_core; server timestamps use the embedding runtime's steady clock.
+// Keeping these as dedicated fixed-field packets avoids changing any existing positional v20 packet.
+#[repr(C)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OxrsysFramePacingTimesyncQuery {
+    pub session_epoch: u64,
+    pub query_sequence: u64,
+    pub server_send_time_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OxrsysFramePacingTimesyncResponse {
+    pub session_epoch: u64,
+    pub query_sequence: u64,
+    pub server_send_time_ns: u64,
+    pub client_receive_time_ns: u64,
+    pub client_send_time_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OxrsysFramePacingDisplayTiming {
+    pub session_epoch: u64,
+    pub display_sequence: u64,
+    // Predicted OpenXR display time mapped into the client's monotonic connection clock.
+    pub predicted_display_time_ns: u64,
+    pub predicted_display_period_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OxrsysFramePacingFrameTarget {
+    pub session_epoch: u64,
+    pub target_sequence: u64,
+    // Existing ALVR video/tracking timestamp. This remains the frame identity.
+    pub frame_timestamp_ns: u64,
+    // Intended display slot in the client's monotonic connection clock. Zero means unknown.
+    pub display_target_time_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OxrsysFramePacingFrameFeedback {
+    pub session_epoch: u64,
+    pub feedback_sequence: u64,
+    pub frame_timestamp_ns: u64,
+    pub decode_complete_time_ns: u64,
+    pub acquire_time_ns: u64,
+    pub display_target_time_ns: u64,
+    pub predicted_display_time_ns: u64,
+    // Slack against the intended slot's acquire deadline. Negative means late.
+    pub acquire_slack_ns: i64,
+    // One for a fresh frame, then increments for every consecutive reuse.
+    pub times_displayed: u32,
+    pub flags: u32,
+}
+
 // todo: use simple string
 #[derive(Serialize, Deserialize, Clone)]
 pub struct VideoStreamingCapabilitiesLegacy {
@@ -46,6 +116,7 @@ pub struct VideoStreamingCapabilities {
     pub prefer_full_range: bool,
     pub preferred_encoding_gamma: f32,
     pub prefer_hdr: bool,
+    pub oxrsys_frame_pacing_version: u16,
 }
 
 // Nasty workaround to make the packet extensible, pushing the limits of protocol compatibility
@@ -107,6 +178,10 @@ pub fn decode_video_streaming_capabilities(
             .as_f64()
             .unwrap_or(1.0) as f32,
         prefer_hdr: caps_json["prefer_hdr"].as_bool().unwrap_or(false),
+        oxrsys_frame_pacing_version: caps_json["oxrsys_frame_pacing_version"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(u16::MAX as u64) as u16,
     })
 }
 
@@ -135,6 +210,8 @@ pub struct NegotiatedStreamingConfig {
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
     pub wired: bool,
+    pub oxrsys_frame_pacing_version: u16,
+    pub oxrsys_frame_pacing_session_epoch: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,6 +258,10 @@ pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig>
     let encoding_gamma = json::from_value(negotiated_json["encoding_gamma"].clone()).unwrap_or(1.0);
     let enable_hdr = json::from_value(negotiated_json["enable_hdr"].clone()).unwrap_or(false);
     let wired = json::from_value(negotiated_json["wired"].clone()).unwrap_or(false);
+    let oxrsys_frame_pacing_version =
+        json::from_value(negotiated_json["oxrsys_frame_pacing_version"].clone()).unwrap_or(0);
+    let oxrsys_frame_pacing_session_epoch =
+        json::from_value(negotiated_json["oxrsys_frame_pacing_session_epoch"].clone()).unwrap_or(0);
 
     Ok(StreamConfig {
         server_version: session_config.server_version,
@@ -195,6 +276,8 @@ pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig>
             encoding_gamma,
             enable_hdr,
             wired,
+            oxrsys_frame_pacing_version,
+            oxrsys_frame_pacing_session_epoch,
         },
     })
 }
@@ -429,5 +512,109 @@ impl RealTimeConfig {
                 .clone()
                 .into_option(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    fn round_trip<T>(packet: T)
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + Debug,
+    {
+        let encoded = bincode::serialize(&packet).unwrap();
+        let decoded = bincode::deserialize::<T>(&encoded).unwrap();
+
+        assert_eq!(decoded, packet);
+        assert_eq!(encoded.len(), size_of::<T>());
+    }
+
+    #[test]
+    fn protocol_20_and_legacy_capabilities_remain_compatible() {
+        assert_eq!(alvr_common::protocol_id(), "20");
+
+        let legacy = VideoStreamingCapabilitiesLegacy {
+            default_view_resolution: UVec2::new(1832, 1920),
+            supported_refresh_rates_plus_extra_data: vec![72.0, 90.0],
+            microphone_sample_rate: 48_000,
+        };
+        let decoded = decode_video_streaming_capabilities(&legacy).unwrap();
+
+        assert_eq!(decoded.oxrsys_frame_pacing_version, 0);
+        assert_eq!(decoded.supported_refresh_rates, vec![72.0, 90.0]);
+    }
+
+    #[test]
+    fn missing_negotiated_pacing_fields_default_to_zero() {
+        let packet = StreamConfigPacket {
+            session: json::to_string(&SessionConfig::default()).unwrap(),
+            negotiated: json::json!({
+                "view_resolution": [1832, 1920],
+                "refresh_rate_hint": 72.0,
+                "game_audio_sample_rate": 48000,
+                "enable_foveated_encoding": false,
+                "use_multimodal_protocol": false,
+                "use_full_range": true,
+                "encoding_gamma": 1.0,
+                "enable_hdr": false,
+                "wired": false
+            })
+            .to_string(),
+        };
+        let decoded = decode_stream_config(&packet).unwrap();
+
+        assert_eq!(decoded.negotiated_config.oxrsys_frame_pacing_version, 0);
+        assert_eq!(
+            decoded.negotiated_config.oxrsys_frame_pacing_session_epoch,
+            0
+        );
+    }
+
+    #[test]
+    fn frame_pacing_packets_have_fixed_round_trip_layouts() {
+        round_trip(OxrsysFramePacingTimesyncQuery {
+            session_epoch: 1,
+            query_sequence: 2,
+            server_send_time_ns: 3,
+        });
+        round_trip(OxrsysFramePacingTimesyncResponse {
+            session_epoch: 1,
+            query_sequence: 2,
+            server_send_time_ns: 3,
+            client_receive_time_ns: 4,
+            client_send_time_ns: 5,
+        });
+        round_trip(OxrsysFramePacingDisplayTiming {
+            session_epoch: 1,
+            display_sequence: 2,
+            predicted_display_time_ns: 3,
+            predicted_display_period_ns: 4,
+        });
+        round_trip(OxrsysFramePacingFrameTarget {
+            session_epoch: 1,
+            target_sequence: 2,
+            frame_timestamp_ns: 3,
+            display_target_time_ns: 4,
+        });
+        round_trip(OxrsysFramePacingFrameFeedback {
+            session_epoch: 1,
+            feedback_sequence: 2,
+            frame_timestamp_ns: 3,
+            decode_complete_time_ns: 4,
+            acquire_time_ns: 5,
+            display_target_time_ns: 6,
+            predicted_display_time_ns: 7,
+            acquire_slack_ns: -8,
+            times_displayed: 2,
+            flags: OXRSYS_FRAME_FEEDBACK_FLAG_SLACK_VALID,
+        });
+
+        assert_eq!(size_of::<OxrsysFramePacingTimesyncQuery>(), 24);
+        assert_eq!(size_of::<OxrsysFramePacingTimesyncResponse>(), 40);
+        assert_eq!(size_of::<OxrsysFramePacingDisplayTiming>(), 32);
+        assert_eq!(size_of::<OxrsysFramePacingFrameTarget>(), 32);
+        assert_eq!(size_of::<OxrsysFramePacingFrameFeedback>(), 72);
     }
 }

@@ -1,6 +1,7 @@
 mod bitrate;
 mod c_api;
 mod connection;
+mod frame_pacing;
 mod hand_gestures;
 mod haptics;
 mod input_mapping;
@@ -14,7 +15,10 @@ pub use c_api::*;
 pub use logging_backend::init_logging;
 pub use tracking::HandType;
 
-use crate::connection::VideoPacket;
+use crate::{
+    connection::VideoPacket,
+    frame_pacing::{FramePacingSnapshot, ServerFramePacingState},
+};
 use alvr_common::{
     dbg_server_core, error,
     glam::Vec2,
@@ -28,7 +32,8 @@ use alvr_events::{EventType, HapticsEvent};
 use alvr_filesystem as afs;
 use alvr_packets::{
     BatteryInfo, ButtonEntry, ClientListAction, DecoderInitializationConfig, Haptics,
-    VideoPacketHeader,
+    OxrsysFramePacingDisplayTiming, OxrsysFramePacingFrameFeedback, OxrsysFramePacingTimesyncQuery,
+    OxrsysFramePacingTimesyncResponse, VideoPacketHeader,
 };
 use alvr_server_io::ServerSessionManager;
 use alvr_session::{CodecType, OpenvrProperty, Settings};
@@ -99,6 +104,12 @@ pub enum ServerCoreEvent {
     RestartPending,
 }
 
+pub enum FramePacingEvent {
+    DisplayTiming(OxrsysFramePacingDisplayTiming),
+    TimesyncResponse(OxrsysFramePacingTimesyncResponse),
+    FrameFeedback(OxrsysFramePacingFrameFeedback),
+}
+
 pub struct ConnectionContext {
     events_sender: mpsc::Sender<ServerCoreEvent>,
     statistics_manager: RwLock<Option<StatisticsManager>>,
@@ -111,6 +122,9 @@ pub struct ConnectionContext {
     clients_to_be_removed: Mutex<HashSet<String>>,
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
+    frame_pacing_state: Mutex<ServerFramePacingState>,
+    frame_pacing_events_sender: SyncSender<FramePacingEvent>,
+    frame_pacing_timesync_sender: Mutex<Option<SyncSender<OxrsysFramePacingTimesyncQuery>>>,
 }
 
 pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
@@ -180,6 +194,26 @@ pub struct ServerCoreContext {
 
 impl ServerCoreContext {
     pub fn new() -> (Self, mpsc::Receiver<ServerCoreEvent>) {
+        let (context, events_receiver, frame_pacing_receiver) = Self::new_internal(0);
+        drop(frame_pacing_receiver);
+        (context, events_receiver)
+    }
+
+    pub(crate) fn new_with_frame_pacing() -> (
+        Self,
+        mpsc::Receiver<ServerCoreEvent>,
+        mpsc::Receiver<FramePacingEvent>,
+    ) {
+        Self::new_internal(alvr_packets::OXRSYS_FRAME_PACING_VERSION_1)
+    }
+
+    fn new_internal(
+        frame_pacing_supported_version: u16,
+    ) -> (
+        Self,
+        mpsc::Receiver<ServerCoreEvent>,
+        mpsc::Receiver<FramePacingEvent>,
+    ) {
         dbg_server_core!("Creating");
 
         if SESSION_MANAGER
@@ -195,6 +229,7 @@ impl ServerCoreContext {
         SESSION_MANAGER.write().clean_client_list();
 
         let (events_sender, events_receiver) = mpsc::channel();
+        let (frame_pacing_events_sender, frame_pacing_events_receiver) = mpsc::sync_channel(256);
 
         // Create a temporary StatisticsManager until a headset connects
         let initial_settings = SESSION_MANAGER.read().settings().clone();
@@ -222,6 +257,11 @@ impl ServerCoreContext {
             clients_to_be_removed: Mutex::new(HashSet::new()),
             video_channel_sender: Mutex::new(None),
             haptics_sender: Mutex::new(None),
+            frame_pacing_state: Mutex::new(ServerFramePacingState::new(
+                frame_pacing_supported_version,
+            )),
+            frame_pacing_events_sender,
+            frame_pacing_timesync_sender: Mutex::new(None),
         });
 
         let webserver_runtime = Runtime::new().unwrap();
@@ -240,6 +280,7 @@ impl ServerCoreContext {
                 webserver_runtime: Some(webserver_runtime),
             },
             events_receiver,
+            frame_pacing_events_receiver,
         )
     }
 
@@ -254,6 +295,32 @@ impl ServerCoreContext {
         *self.connection_thread.write() = Some(thread::spawn(move || {
             connection::handshake_loop(connection_context, lifecycle_state);
         }));
+    }
+
+    pub fn frame_pacing_snapshot(&self) -> FramePacingSnapshot {
+        self.connection_context.frame_pacing_state.lock().snapshot()
+    }
+
+    pub fn send_frame_pacing_timesync(&self, server_send_time_ns: u64) -> bool {
+        let Some(mut state) = self.connection_context.frame_pacing_state.try_lock() else {
+            return false;
+        };
+        let Some(packet) = state.next_timesync_query(server_send_time_ns) else {
+            return false;
+        };
+        drop(state);
+        let Some(sender_lock) = self
+            .connection_context
+            .frame_pacing_timesync_sender
+            .try_lock()
+        else {
+            return false;
+        };
+        let Some(sender) = &*sender_lock else {
+            return false;
+        };
+
+        sender.try_send(packet).is_ok()
     }
 
     pub fn get_device_motion(
@@ -360,14 +427,33 @@ impl ServerCoreContext {
         });
     }
 
-    pub fn send_video_nal(&self, target_timestamp: Duration, nal_buffer: Vec<u8>, is_idr: bool) {
-        dbg_server_core!("send_video_nal");
+    pub fn send_video_nal(
+        &self,
+        target_timestamp: Duration,
+        nal_buffer: Vec<u8>,
+        is_idr: bool,
+    ) -> bool {
+        self.send_video_nal_paced(target_timestamp, 0, nal_buffer, is_idr)
+    }
+
+    pub fn send_video_nal_paced(
+        &self,
+        target_timestamp: Duration,
+        display_target_time_ns: u64,
+        nal_buffer: Vec<u8>,
+        is_idr: bool,
+    ) -> bool {
+        dbg_server_core!("send_video_nal_paced");
 
         // start in the corrupts state, the client didn't receive the initial IDR yet.
         static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
         static LAST_IDR_INSTANT: Lazy<Mutex<Instant>> = Lazy::new(|| Mutex::new(Instant::now()));
 
-        if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
+        let Some(sender_slot) = self.connection_context.video_channel_sender.try_lock() else {
+            return false;
+        };
+        let mut enqueued = false;
+        if let Some(sender) = &*sender_slot {
             let buffer_size = nal_buffer.len();
 
             if is_idr {
@@ -414,22 +500,23 @@ impl ServerCoreContext {
                     file.write_all(&nal_buffer).ok();
                 }
 
-                if matches!(
-                    sender.try_send(VideoPacket {
-                        header: VideoPacketHeader {
-                            timestamp: target_timestamp,
-                            is_idr
-                        },
-                        payload: nal_buffer,
-                    }),
-                    Err(TrySendError::Full(_))
-                ) {
-                    STREAM_CORRUPTED.store(true, Ordering::SeqCst);
-                    self.connection_context
-                        .events_sender
-                        .send(ServerCoreEvent::RequestIDR)
-                        .ok();
-                    warn!("Dropping video packet. Reason: Can't push to network");
+                match sender.try_send(VideoPacket {
+                    header: VideoPacketHeader {
+                        timestamp: target_timestamp,
+                        is_idr,
+                    },
+                    display_target_time_ns,
+                    payload: nal_buffer,
+                }) {
+                    Ok(()) => enqueued = true,
+                    Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                        STREAM_CORRUPTED.store(true, Ordering::SeqCst);
+                        self.connection_context
+                            .events_sender
+                            .send(ServerCoreEvent::RequestIDR)
+                            .ok();
+                        warn!("Dropping video packet. Reason: Can't push to network");
+                    }
                 }
             } else {
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
@@ -444,6 +531,8 @@ impl ServerCoreContext {
                     .report_frame_encoded(target_timestamp, encoder_latency, buffer_size);
             }
         }
+
+        enqueued
     }
 
     pub fn get_dynamic_encoder_params(&self) -> Option<DynamicEncoderParams> {

@@ -7,7 +7,10 @@ mod passthrough;
 mod stream;
 
 use crate::stream::ParsedStreamConfig;
-use alvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
+use alvr_client_core::{
+    frame_pacing::{client_monotonic_now_ns, FramePacingClockMapper},
+    ClientCapabilities, ClientCoreContext, ClientCoreEvent,
+};
 use alvr_common::settings_schema::Switch;
 use alvr_common::{
     error,
@@ -275,6 +278,7 @@ pub fn entry_point() {
             prefer_full_range: true,
             preferred_encoding_gamma: 1.0,
             prefer_hdr: false,
+            oxrsys_frame_pacing_version: alvr_packets::OXRSYS_FRAME_PACING_VERSION_1,
         };
         let core_context = Arc::new(ClientCoreContext::new(capabilities));
 
@@ -311,6 +315,7 @@ pub fn entry_point() {
 
         let mut session_running = false;
         let mut stream_context = None::<StreamContext>;
+        let mut frame_pacing_clock_mapper = FramePacingClockMapper::default();
         let mut passthrough_layer = None;
 
         let mut event_storage = xr::EventDataBuffer::new();
@@ -388,6 +393,7 @@ pub fn entry_point() {
                         lobby.update_hud_message(&message);
                     }
                     ClientCoreEvent::StreamingStarted(config) => {
+                        frame_pacing_clock_mapper.reset();
                         let config = ParsedStreamConfig::new(&config);
 
                         let context = StreamContext::new(
@@ -406,6 +412,7 @@ pub fn entry_point() {
                         stream_context = Some(context);
                     }
                     ClientCoreEvent::StreamingStopped => {
+                        frame_pacing_clock_mapper.reset();
                         if passthrough_layer.is_none() {
                             passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
                         }
@@ -467,6 +474,25 @@ pub fn entry_point() {
                 Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
             let vsync_time =
                 Duration::from_nanos(frame_state.predicted_display_time.as_nanos() as _);
+            // XrTime is runtime-defined and std::time::Instant has an opaque epoch. Sample both
+            // clocks explicitly and map the predicted display time into the connection clock.
+            let client_before_ns = client_monotonic_now_ns();
+            let pacing_display_time_ns = xr_runtime_now(&xr_instance).and_then(|xr_now| {
+                let client_after_ns = client_monotonic_now_ns();
+                let client_sample_ns = client_before_ns
+                    .saturating_add(client_after_ns.saturating_sub(client_before_ns) / 2);
+                frame_pacing_clock_mapper.update(xr_now.as_nanos(), client_sample_ns);
+                frame_pacing_clock_mapper.map_xr_time(
+                    frame_state.predicted_display_time.as_nanos(),
+                    client_after_ns,
+                )
+            });
+            if let Some(predicted_display_time_ns) = pacing_display_time_ns {
+                core_context.report_frame_pacing_display_timing(
+                    predicted_display_time_ns,
+                    frame_interval.as_nanos() as u64,
+                );
+            }
 
             xr_frame_stream.begin().unwrap();
 
@@ -484,7 +510,7 @@ pub fn entry_point() {
 
             // todo: allow rendering lobby and stream layers at the same time and add cross fade
             let (layer, display_time) = if let Some(stream) = &mut stream_context {
-                stream.render(frame_interval, vsync_time)
+                stream.render(frame_interval, vsync_time, pacing_display_time_ns)
             } else {
                 (lobby.render(vsync_time), vsync_time)
             };
@@ -502,6 +528,15 @@ pub fn entry_point() {
                 xr::EnvironmentBlendMode::OPAQUE,
                 layers,
             );
+
+            if res.is_ok() {
+                if let Some(stream) = &mut stream_context {
+                    stream.report_frame_presented(
+                        pacing_display_time_ns,
+                        frame_interval.as_nanos() as u64,
+                    );
+                }
+            }
 
             if let Err(e) = res {
                 let time = to_xr_time(display_time);

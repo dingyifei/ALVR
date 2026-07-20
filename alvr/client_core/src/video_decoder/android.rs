@@ -133,6 +133,52 @@ impl VideoDecoderSource {
             None
         }
     }
+
+    pub fn dequeue_frame_for_display(
+        &mut self,
+        display_time_ns: u64,
+        display_period_ns: u64,
+        mut target_for_frame: impl FnMut(Duration) -> Option<u64>,
+    ) -> Option<(Duration, *mut c_void)> {
+        const MAX_LATCH_QUEUE_DEPTH: usize = 3;
+
+        let mut image_queue_lock = self.image_queue.lock();
+        if image_queue_lock
+            .front()
+            .is_some_and(|queued_image| queued_image.in_use)
+        {
+            image_queue_lock.pop_front();
+        }
+        while image_queue_lock.len() > MAX_LATCH_QUEUE_DEPTH {
+            image_queue_lock.pop_front();
+        }
+
+        let timestamps = image_queue_lock
+            .iter()
+            .map(|image| image.timestamp.as_nanos() as u64)
+            .collect::<Vec<_>>();
+        let due_index = crate::frame_pacing::select_frame_for_display(
+            &timestamps,
+            display_time_ns,
+            display_period_ns,
+            |timestamp_ns| target_for_frame(Duration::from_nanos(timestamp_ns)),
+        )?;
+        for _ in 0..due_index {
+            image_queue_lock.pop_front();
+        }
+
+        let queued_image = image_queue_lock.front_mut()?;
+        queued_image.in_use = true;
+        Some((
+            queued_image.timestamp,
+            queued_image
+                .image
+                .hardware_buffer()
+                .unwrap()
+                .as_ptr()
+                .cast(),
+        ))
+    }
 }
 
 impl Drop for VideoDecoderSource {

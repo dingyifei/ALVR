@@ -1,6 +1,7 @@
 #![allow(clippy::if_same_then_else)]
 
 use crate::{
+    frame_pacing::{client_monotonic_now_ns, try_send_bounded, FrameMetadataRing},
     logging_backend::{LogMirrorData, LOG_CHANNEL_SENDER},
     sockets::AnnouncerSocket,
     statistics::StatisticsManager,
@@ -15,9 +16,13 @@ use alvr_common::{
     Pose, RelaxedAtomic, ViewParams, ALVR_VERSION,
 };
 use alvr_packets::{
-    ClientConnectionResult, ClientControlPacket, ClientStatistics, Haptics, RealTimeConfig,
+    ClientConnectionResult, ClientControlPacket, ClientStatistics, Haptics,
+    OxrsysFramePacingDisplayTiming, OxrsysFramePacingFrameFeedback, OxrsysFramePacingFrameTarget,
+    OxrsysFramePacingTimesyncQuery, OxrsysFramePacingTimesyncResponse, RealTimeConfig,
     ServerControlPacket, StreamConfigPacket, Tracking, VideoPacketHeader,
-    VideoStreamingCapabilities, AUDIO, HAPTICS, STATISTICS, TRACKING, VIDEO,
+    VideoStreamingCapabilities, AUDIO, HAPTICS, OXRSYS_FRAME_PACING_DISPLAY_TIMING,
+    OXRSYS_FRAME_PACING_FRAME_FEEDBACK, OXRSYS_FRAME_PACING_FRAME_TARGET,
+    OXRSYS_FRAME_PACING_TIMESYNC, OXRSYS_FRAME_PACING_VERSION_1, STATISTICS, TRACKING, VIDEO,
 };
 use alvr_session::{settings_schema::Switch, SocketProtocol};
 use alvr_sockets::{
@@ -26,7 +31,11 @@ use alvr_sockets::{
 };
 use std::{
     collections::VecDeque,
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicU16, AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -62,8 +71,15 @@ const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+const FRAME_PACING_OUTBOUND_CAPACITY: usize = 64;
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
+
+pub(crate) enum ClientPacingPacket {
+    DisplayTiming(OxrsysFramePacingDisplayTiming),
+    TimesyncResponse(OxrsysFramePacingTimesyncResponse),
+    FrameFeedback(OxrsysFramePacingFrameFeedback),
+}
 
 #[derive(Default)]
 pub struct ConnectionContext {
@@ -80,6 +96,12 @@ pub struct ConnectionContext {
     pub uses_multimodal_protocol: RelaxedAtomic,
     pub velocities_multiplier: RwLock<f32>,
     pub max_prediction: RwLock<Duration>,
+    pub frame_pacing_version: AtomicU16,
+    pub frame_pacing_epoch: AtomicU64,
+    pub display_sequence: AtomicU64,
+    pub feedback_sequence: AtomicU64,
+    pub pacing_sender: Mutex<Option<SyncSender<ClientPacingPacket>>>,
+    pub frame_metadata: Mutex<FrameMetadataRing>,
 }
 
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
@@ -97,6 +119,30 @@ fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str
 
 fn is_streaming(ctx: &ConnectionContext) -> bool {
     *ctx.state.read() == ConnectionState::Streaming
+}
+
+fn configure_frame_pacing(ctx: &ConnectionContext, version: u16, epoch: u64) {
+    ctx.frame_pacing_epoch.store(epoch, Ordering::Release);
+    ctx.frame_pacing_version.store(version, Ordering::Release);
+    ctx.display_sequence.store(0, Ordering::Relaxed);
+    ctx.feedback_sequence.store(0, Ordering::Relaxed);
+    ctx.frame_metadata.lock().reset(version, epoch);
+}
+
+fn reset_frame_pacing(ctx: &ConnectionContext) {
+    *ctx.pacing_sender.lock() = None;
+    configure_frame_pacing(ctx, 0, 0);
+}
+
+fn try_queue_pacing(ctx: &ConnectionContext, packet: ClientPacingPacket) -> bool {
+    let Some(sender_lock) = ctx.pacing_sender.try_lock() else {
+        return false;
+    };
+    let Some(sender) = &*sender_lock else {
+        return false;
+    };
+
+    try_send_bounded(sender, packet)
 }
 
 pub fn connection_lifecycle_loop(
@@ -125,6 +171,7 @@ pub fn connection_lifecycle_loop(
             debug!("Skip try connection because the device is sleeping");
         }
 
+        reset_frame_pacing(&ctx);
         *ctx.state.write() = ConnectionState::Disconnected;
         ctx.disconnected_notif.notify_all();
 
@@ -212,6 +259,7 @@ fn connection_pipeline(
                     prefer_full_range: capabilities.prefer_full_range,
                     preferred_encoding_gamma: capabilities.preferred_encoding_gamma,
                     prefer_hdr: capabilities.prefer_hdr,
+                    oxrsys_frame_pacing_version: capabilities.oxrsys_frame_pacing_version,
                 })
                 .to_con()?,
             ),
@@ -230,6 +278,20 @@ fn connection_pipeline(
 
     let settings = stream_config.settings;
     let negotiated_config = stream_config.negotiated_config;
+    let frame_pacing_version = if negotiated_config.oxrsys_frame_pacing_version
+        == OXRSYS_FRAME_PACING_VERSION_1
+        && negotiated_config.oxrsys_frame_pacing_session_epoch != 0
+    {
+        OXRSYS_FRAME_PACING_VERSION_1
+    } else {
+        0
+    };
+    let frame_pacing_epoch = if frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1 {
+        negotiated_config.oxrsys_frame_pacing_session_epoch
+    } else {
+        0
+    };
+    configure_frame_pacing(&ctx, frame_pacing_version, frame_pacing_epoch);
 
     *ctx.velocities_multiplier.write() = settings.extra.velocities_multiplier;
     *ctx.max_prediction.write() = Duration::from_millis(settings.headset.max_prediction_ms);
@@ -311,6 +373,39 @@ fn connection_pipeline(
     let mut haptics_receiver =
         stream_socket.subscribe_to_stream::<Haptics>(HAPTICS, MAX_UNREAD_PACKETS);
     let statistics_sender = stream_socket.request_stream(STATISTICS);
+    let mut frame_pacing_timesync_receiver =
+        (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1).then(|| {
+            stream_socket.subscribe_to_stream::<OxrsysFramePacingTimesyncQuery>(
+                OXRSYS_FRAME_PACING_TIMESYNC,
+                MAX_UNREAD_PACKETS,
+            )
+        });
+    let mut frame_pacing_target_receiver = (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1)
+        .then(|| {
+            stream_socket.subscribe_to_stream::<OxrsysFramePacingFrameTarget>(
+                OXRSYS_FRAME_PACING_FRAME_TARGET,
+                MAX_UNREAD_PACKETS,
+            )
+        });
+    let mut frame_pacing_display_sender = (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1)
+        .then(|| {
+            stream_socket.request_stream::<OxrsysFramePacingDisplayTiming>(
+                OXRSYS_FRAME_PACING_DISPLAY_TIMING,
+            )
+        });
+    let mut frame_pacing_timesync_sender = (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1)
+        .then(|| {
+            stream_socket
+                .request_stream::<OxrsysFramePacingTimesyncResponse>(OXRSYS_FRAME_PACING_TIMESYNC)
+        });
+    let mut frame_pacing_feedback_sender = (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1)
+        .then(|| {
+            stream_socket.request_stream::<OxrsysFramePacingFrameFeedback>(
+                OXRSYS_FRAME_PACING_FRAME_FEEDBACK,
+            )
+        });
+    let (frame_pacing_outbound_sender, frame_pacing_outbound_receiver) =
+        mpsc::sync_channel(FRAME_PACING_OUTBOUND_CAPACITY);
 
     let video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
@@ -360,6 +455,92 @@ fn connection_pipeline(
                     }
                     warn!("Dropped video packet. Reason: Waiting for IDR frame")
                 }
+            }
+        }
+    });
+
+    let frame_pacing_send_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        move || {
+            while is_streaming(&ctx) {
+                let packet =
+                    match frame_pacing_outbound_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
+                        Ok(packet) => packet,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    };
+
+                let result = match packet {
+                    ClientPacingPacket::DisplayTiming(packet) => frame_pacing_display_sender
+                        .as_mut()
+                        .map(|sender| sender.send_header(&packet)),
+                    ClientPacingPacket::TimesyncResponse(mut packet) => {
+                        packet.client_send_time_ns = client_monotonic_now_ns();
+                        frame_pacing_timesync_sender
+                            .as_mut()
+                            .map(|sender| sender.send_header(&packet))
+                    }
+                    ClientPacingPacket::FrameFeedback(packet) => frame_pacing_feedback_sender
+                        .as_mut()
+                        .map(|sender| sender.send_header(&packet)),
+                };
+                if result.is_some_and(|result| result.is_err()) {
+                    return;
+                }
+            }
+        }
+    });
+
+    let frame_pacing_timesync_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        move || {
+            let Some(receiver) = frame_pacing_timesync_receiver.as_mut() else {
+                return;
+            };
+            while is_streaming(&ctx) {
+                let data = match receiver.recv(STREAMING_RECV_TIMEOUT) {
+                    Ok(data) => data,
+                    Err(ConnectionError::TryAgain(_)) => continue,
+                    Err(ConnectionError::Other(_)) => return,
+                };
+                let Ok(query) = data.get_header() else {
+                    continue;
+                };
+                let receive_time_ns = client_monotonic_now_ns();
+                if query.session_epoch != ctx.frame_pacing_epoch.load(Ordering::Acquire) {
+                    continue;
+                }
+
+                try_queue_pacing(
+                    &ctx,
+                    ClientPacingPacket::TimesyncResponse(OxrsysFramePacingTimesyncResponse {
+                        session_epoch: query.session_epoch,
+                        query_sequence: query.query_sequence,
+                        server_send_time_ns: query.server_send_time_ns,
+                        client_receive_time_ns: receive_time_ns,
+                        client_send_time_ns: 0,
+                    }),
+                );
+            }
+        }
+    });
+
+    let frame_pacing_target_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        move || {
+            let Some(receiver) = frame_pacing_target_receiver.as_mut() else {
+                return;
+            };
+            while is_streaming(&ctx) {
+                let data = match receiver.recv(STREAMING_RECV_TIMEOUT) {
+                    Ok(data) => data,
+                    Err(ConnectionError::TryAgain(_)) => continue,
+                    Err(ConnectionError::Other(_)) => return,
+                };
+                let Ok(target) = data.get_header() else {
+                    continue;
+                };
+                ctx.frame_metadata.lock().record_target(target);
             }
         }
     });
@@ -570,6 +751,9 @@ fn connection_pipeline(
     *ctx.control_sender.lock() = Some(control_sender);
     *ctx.tracking_sender.lock() = Some(tracking_sender);
     *ctx.statistics_sender.lock() = Some(statistics_sender);
+    if frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1 {
+        *ctx.pacing_sender.lock() = Some(frame_pacing_outbound_sender);
+    }
     if let Switch::Enabled(filter_level) = settings.extra.logging.client_log_report_level {
         *LOG_CHANNEL_SENDER.lock() = Some(LogMirrorData {
             sender: log_channel_sender,
@@ -591,6 +775,7 @@ fn connection_pipeline(
     *ctx.control_sender.lock() = None;
     *ctx.tracking_sender.lock() = None;
     *ctx.statistics_sender.lock() = None;
+    reset_frame_pacing(&ctx);
     *LOG_CHANNEL_SENDER.lock() = None;
 
     event_queue
@@ -603,6 +788,9 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: Destroying streams");
 
     video_receive_thread.join().ok();
+    frame_pacing_send_thread.join().ok();
+    frame_pacing_timesync_thread.join().ok();
+    frame_pacing_target_thread.join().ok();
     game_audio_thread.join().ok();
     microphone_thread.join().ok();
     haptics_receive_thread.join().ok();

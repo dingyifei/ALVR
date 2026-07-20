@@ -214,6 +214,7 @@ fn client_thread(
         prefer_full_range: true,
         preferred_encoding_gamma: 1.0,
         prefer_hdr: false,
+        oxrsys_frame_pacing_version: 0,
     };
     let client_core_context = Arc::new(ClientCoreContext::new(capabilities));
 

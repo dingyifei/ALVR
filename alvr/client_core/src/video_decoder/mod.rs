@@ -48,6 +48,27 @@ impl VideoDecoderSource {
         #[cfg(not(target_os = "android"))]
         None
     }
+
+    /// Returns the newest decoded frame due for this intended display slot. Frames carrying a
+    /// future target stay queued; missing/raced metadata fails closed to queue-front behavior.
+    #[allow(unused_variables)]
+    pub fn get_frame_for_display(
+        &mut self,
+        display_time_ns: u64,
+        display_period_ns: u64,
+        target_for_frame: impl FnMut(Duration) -> Option<u64>,
+    ) -> Option<(Duration, *mut std::ffi::c_void)> {
+        #[cfg(target_os = "android")]
+        {
+            self.inner.dequeue_frame_for_display(
+                display_time_ns,
+                display_period_ns,
+                target_for_frame,
+            )
+        }
+        #[cfg(not(target_os = "android"))]
+        None
+    }
 }
 
 // report_frame_decoded: (target_timestamp: Duration) -> ()

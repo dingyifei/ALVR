@@ -7,6 +7,7 @@
 
 mod c_api;
 mod connection;
+pub mod frame_pacing;
 mod logging_backend;
 mod sockets;
 mod statistics;
@@ -25,14 +26,16 @@ use alvr_common::{
     HAND_RIGHT_ID, HEAD_ID,
 };
 use alvr_packets::{
-    BatteryInfo, ButtonEntry, ClientControlPacket, FaceData, RealTimeConfig,
-    ReservedClientControlPacket, StreamConfig, Tracking, ViewsConfig,
+    BatteryInfo, ButtonEntry, ClientControlPacket, FaceData, OxrsysFramePacingDisplayTiming,
+    OxrsysFramePacingFrameFeedback, RealTimeConfig, ReservedClientControlPacket, StreamConfig,
+    Tracking, ViewsConfig, OXRSYS_FRAME_PACING_VERSION_1,
 };
 use alvr_session::CodecType;
-use connection::{ConnectionContext, DecoderCallback};
+use connection::{ClientPacingPacket, ConnectionContext, DecoderCallback};
+use frame_pacing::{client_monotonic_now_ns, try_send_bounded, FrameTimingMetadata};
 use std::{
     collections::{HashSet, VecDeque},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -71,6 +74,7 @@ pub struct ClientCapabilities {
     pub prefer_full_range: bool,
     pub preferred_encoding_gamma: f32,
     pub prefer_hdr: bool,
+    pub oxrsys_frame_pacing_version: u16,
 }
 
 pub struct ClientCoreContext {
@@ -347,8 +351,87 @@ impl ClientCoreContext {
         }
     }
 
+    pub fn frame_pacing_version(&self) -> u16 {
+        self.connection_context
+            .frame_pacing_version
+            .load(Ordering::Acquire)
+    }
+
+    pub fn report_frame_pacing_display_timing(
+        &self,
+        predicted_display_time_ns: u64,
+        predicted_display_period_ns: u64,
+    ) -> bool {
+        let epoch = self
+            .connection_context
+            .frame_pacing_epoch
+            .load(Ordering::Acquire);
+        if self.frame_pacing_version() != OXRSYS_FRAME_PACING_VERSION_1
+            || epoch == 0
+            || predicted_display_time_ns == 0
+            || predicted_display_period_ns == 0
+        {
+            return false;
+        }
+
+        let packet = OxrsysFramePacingDisplayTiming {
+            session_epoch: epoch,
+            display_sequence: self
+                .connection_context
+                .display_sequence
+                .fetch_add(1, Ordering::Relaxed)
+                + 1,
+            predicted_display_time_ns,
+            predicted_display_period_ns,
+        };
+        self.try_send_frame_pacing(ClientPacingPacket::DisplayTiming(packet))
+    }
+
+    pub fn report_frame_pacing_feedback(
+        &self,
+        mut feedback: OxrsysFramePacingFrameFeedback,
+    ) -> bool {
+        let epoch = self
+            .connection_context
+            .frame_pacing_epoch
+            .load(Ordering::Acquire);
+        if self.frame_pacing_version() != OXRSYS_FRAME_PACING_VERSION_1 || epoch == 0 {
+            return false;
+        }
+
+        feedback.session_epoch = epoch;
+        feedback.feedback_sequence = self
+            .connection_context
+            .feedback_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        self.try_send_frame_pacing(ClientPacingPacket::FrameFeedback(feedback))
+    }
+
+    pub fn frame_pacing_metadata(&self, timestamp: Duration) -> Option<FrameTimingMetadata> {
+        self.connection_context
+            .frame_metadata
+            .try_lock()
+            .and_then(|ring| ring.get(timestamp.as_nanos() as u64))
+    }
+
+    fn try_send_frame_pacing(&self, packet: ClientPacingPacket) -> bool {
+        let Some(sender_lock) = self.connection_context.pacing_sender.try_lock() else {
+            return false;
+        };
+        let Some(sender) = &*sender_lock else {
+            return false;
+        };
+
+        try_send_bounded(sender, packet)
+    }
+
     pub fn report_frame_decoded(&self, timestamp: Duration) {
         dbg_client_core!("report_frame_decoded");
+
+        if let Some(mut ring) = self.connection_context.frame_metadata.try_lock() {
+            ring.record_decode_complete(timestamp.as_nanos() as u64, client_monotonic_now_ns());
+        }
 
         if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
             stats.report_frame_decoded(timestamp);

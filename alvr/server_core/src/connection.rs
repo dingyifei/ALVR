@@ -5,7 +5,8 @@ use crate::{
     sockets::WelcomeSocket,
     statistics::StatisticsManager,
     tracking::{self, TrackingManager},
-    ConnectionContext, ServerCoreEvent, ViewsConfig, FILESYSTEM_LAYOUT, SESSION_MANAGER,
+    ConnectionContext, FramePacingEvent, ServerCoreEvent, ViewsConfig, FILESYSTEM_LAYOUT,
+    SESSION_MANAGER,
 };
 use alvr_adb::{WiredConnection, WiredConnectionStatus};
 use alvr_common::{
@@ -20,8 +21,13 @@ use alvr_common::{
 use alvr_events::{AdbEvent, ButtonEvent, EventType};
 use alvr_packets::{
     ClientConnectionResult, ClientControlPacket, ClientListAction, ClientStatistics,
-    NegotiatedStreamingConfig, RealTimeConfig, ReservedClientControlPacket, ServerControlPacket,
-    Tracking, VideoPacketHeader, AUDIO, HAPTICS, STATISTICS, TRACKING, VIDEO,
+    NegotiatedStreamingConfig, OxrsysFramePacingDisplayTiming, OxrsysFramePacingFrameFeedback,
+    OxrsysFramePacingFrameTarget, OxrsysFramePacingTimesyncQuery,
+    OxrsysFramePacingTimesyncResponse, RealTimeConfig, ReservedClientControlPacket,
+    ServerControlPacket, Tracking, VideoPacketHeader, AUDIO, HAPTICS,
+    OXRSYS_FRAME_PACING_DISPLAY_TIMING, OXRSYS_FRAME_PACING_FRAME_FEEDBACK,
+    OXRSYS_FRAME_PACING_FRAME_TARGET, OXRSYS_FRAME_PACING_TIMESYNC, OXRSYS_FRAME_PACING_VERSION_1,
+    STATISTICS, TRACKING, VIDEO,
 };
 use alvr_session::{
     BodyTrackingBDConfig, BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize,
@@ -36,7 +42,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     process::Command,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::RecvTimeoutError,
         Arc,
     },
@@ -50,9 +56,12 @@ pub const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+const FRAME_PACING_OUTBOUND_CAPACITY: usize = 32;
+static NEXT_FRAME_PACING_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 pub struct VideoPacket {
     pub header: VideoPacketHeader,
+    pub display_target_time_ns: u64,
     pub payload: Vec<u8>,
 }
 
@@ -548,6 +557,21 @@ fn try_connect(
     Ok(())
 }
 
+struct FramePacingSessionGuard {
+    ctx: Arc<ConnectionContext>,
+    session_epoch: u64,
+}
+
+impl Drop for FramePacingSessionGuard {
+    fn drop(&mut self) {
+        *self.ctx.frame_pacing_timesync_sender.lock() = None;
+        self.ctx
+            .frame_pacing_state
+            .lock()
+            .end_session(self.session_epoch);
+    }
+}
+
 // RAII cleanup for every exit path of connection_pipeline after the stream socket exists:
 // closes the stream writer fd and clears the global sender slots, so early `?` returns (e.g.
 // virtual microphone creation failing on macOS) can't leave a StreamSender in ConnectionContext
@@ -575,6 +599,7 @@ impl Drop for StreamCleanupGuard {
             self.close_handle.close();
             *self.ctx.video_channel_sender.lock() = None;
             *self.ctx.haptics_sender.lock() = None;
+            *self.ctx.frame_pacing_timesync_sender.lock() = None;
         }
     }
 }
@@ -840,6 +865,28 @@ fn connection_pipeline(
     };
 
     let wired = client_ip.is_loopback();
+    let frame_pacing_supported_version = ctx.frame_pacing_state.lock().snapshot().supported_version;
+    let frame_pacing_version = if frame_pacing_supported_version >= OXRSYS_FRAME_PACING_VERSION_1
+        && streaming_caps.oxrsys_frame_pacing_version >= OXRSYS_FRAME_PACING_VERSION_1
+    {
+        OXRSYS_FRAME_PACING_VERSION_1
+    } else {
+        0
+    };
+    let frame_pacing_session_epoch = if frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1 {
+        NEXT_FRAME_PACING_EPOCH
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1)
+    } else {
+        0
+    };
+    ctx.frame_pacing_state
+        .lock()
+        .begin_session(frame_pacing_version, frame_pacing_session_epoch);
+    let _frame_pacing_session_guard = FramePacingSessionGuard {
+        ctx: Arc::clone(&ctx),
+        session_epoch: frame_pacing_session_epoch,
+    };
 
     dbg_connection!("connection_pipeline: send streaming config");
     let stream_config_packet = alvr_packets::encode_stream_config(
@@ -854,6 +901,8 @@ fn connection_pipeline(
             encoding_gamma,
             enable_hdr,
             wired,
+            oxrsys_frame_pacing_version: frame_pacing_version,
+            oxrsys_frame_pacing_session_epoch: frame_pacing_session_epoch,
         },
     )
     .to_con()?;
@@ -935,6 +984,39 @@ fn connection_pipeline(
     let haptics_sender = stream_socket.request_stream(HAPTICS);
     let mut statics_receiver =
         stream_socket.subscribe_to_stream::<ClientStatistics>(STATISTICS, MAX_UNREAD_PACKETS);
+    let mut frame_pacing_target_sender = (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1)
+        .then(|| {
+            stream_socket
+                .request_stream::<OxrsysFramePacingFrameTarget>(OXRSYS_FRAME_PACING_FRAME_TARGET)
+        });
+    let mut frame_pacing_timesync_stream_sender =
+        (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1).then(|| {
+            stream_socket
+                .request_stream::<OxrsysFramePacingTimesyncQuery>(OXRSYS_FRAME_PACING_TIMESYNC)
+        });
+    let mut frame_pacing_display_receiver = (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1)
+        .then(|| {
+            stream_socket.subscribe_to_stream::<OxrsysFramePacingDisplayTiming>(
+                OXRSYS_FRAME_PACING_DISPLAY_TIMING,
+                MAX_UNREAD_PACKETS,
+            )
+        });
+    let mut frame_pacing_timesync_receiver =
+        (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1).then(|| {
+            stream_socket.subscribe_to_stream::<OxrsysFramePacingTimesyncResponse>(
+                OXRSYS_FRAME_PACING_TIMESYNC,
+                MAX_UNREAD_PACKETS,
+            )
+        });
+    let mut frame_pacing_feedback_receiver =
+        (frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1).then(|| {
+            stream_socket.subscribe_to_stream::<OxrsysFramePacingFrameFeedback>(
+                OXRSYS_FRAME_PACING_FRAME_FEEDBACK,
+                MAX_UNREAD_PACKETS,
+            )
+        });
+    let (frame_pacing_timesync_sender, frame_pacing_timesync_channel_receiver) =
+        std::sync::mpsc::sync_channel(FRAME_PACING_OUTBOUND_CAPACITY);
 
     // The socket itself is moved into stream_receive_thread; keep a handle so the teardown tail
     // can drop the writer fd on every disconnect flavor, not only stream-recv errors.
@@ -958,18 +1040,39 @@ fn connection_pipeline(
         std::sync::mpsc::sync_channel(initial_settings.connection.max_queued_server_video_frames);
     *ctx.video_channel_sender.lock() = Some(video_channel_sender);
     *ctx.haptics_sender.lock() = Some(haptics_sender);
+    if frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1 {
+        *ctx.frame_pacing_timesync_sender.lock() = Some(frame_pacing_timesync_sender);
+    }
 
     let video_send_thread = thread::spawn({
         let client_hostname = client_hostname.clone();
         move || {
             let mut send_error_count = 0_usize;
+            let mut target_sequence = 0_u64;
             while is_streaming(&client_hostname) {
-                let VideoPacket { header, payload } =
-                    match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
-                        Ok(packet) => packet,
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    };
+                let VideoPacket {
+                    header,
+                    display_target_time_ns,
+                    payload,
+                } = match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
+                    Ok(packet) => packet,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
+
+                if display_target_time_ns != 0 {
+                    if let Some(sender) = frame_pacing_target_sender.as_mut() {
+                        target_sequence = target_sequence.wrapping_add(1).max(1);
+                        let target = OxrsysFramePacingFrameTarget {
+                            session_epoch: frame_pacing_session_epoch,
+                            target_sequence,
+                            frame_timestamp_ns: header.timestamp.as_nanos() as u64,
+                            display_target_time_ns,
+                        };
+                        // Target loss is safe: the client treats the frame as untargeted.
+                        sender.send_header(&target).ok();
+                    }
+                }
 
                 let mut buffer = video_sender.get_buffer(&header).unwrap();
                 // todo: make encoder write to socket buffers directly to avoid copy
@@ -988,6 +1091,106 @@ fn connection_pipeline(
                         }
                         send_error_count += 1;
                     }
+                }
+            }
+        }
+    });
+
+    let frame_pacing_timesync_send_thread = thread::spawn({
+        let client_hostname = client_hostname.clone();
+        move || {
+            while is_streaming(&client_hostname) {
+                let query = match frame_pacing_timesync_channel_receiver
+                    .recv_timeout(STREAMING_RECV_TIMEOUT)
+                {
+                    Ok(query) => query,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
+                let Some(sender) = frame_pacing_timesync_stream_sender.as_mut() else {
+                    return;
+                };
+                if sender.send_header(&query).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    let frame_pacing_display_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        let client_hostname = client_hostname.clone();
+        move || {
+            let Some(receiver) = frame_pacing_display_receiver.as_mut() else {
+                return;
+            };
+            while is_streaming(&client_hostname) {
+                let data = match receiver.recv(STREAMING_RECV_TIMEOUT) {
+                    Ok(data) => data,
+                    Err(ConnectionError::TryAgain(_)) => continue,
+                    Err(ConnectionError::Other(_)) => return,
+                };
+                let Ok(packet) = data.get_header() else {
+                    continue;
+                };
+                if ctx.frame_pacing_state.lock().accept_display_timing(&packet) {
+                    ctx.frame_pacing_events_sender
+                        .try_send(FramePacingEvent::DisplayTiming(packet))
+                        .ok();
+                }
+            }
+        }
+    });
+
+    let frame_pacing_timesync_receive_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        let client_hostname = client_hostname.clone();
+        move || {
+            let Some(receiver) = frame_pacing_timesync_receiver.as_mut() else {
+                return;
+            };
+            while is_streaming(&client_hostname) {
+                let data = match receiver.recv(STREAMING_RECV_TIMEOUT) {
+                    Ok(data) => data,
+                    Err(ConnectionError::TryAgain(_)) => continue,
+                    Err(ConnectionError::Other(_)) => return,
+                };
+                let Ok(packet) = data.get_header() else {
+                    continue;
+                };
+                if ctx
+                    .frame_pacing_state
+                    .lock()
+                    .accept_timesync_response(&packet)
+                {
+                    ctx.frame_pacing_events_sender
+                        .try_send(FramePacingEvent::TimesyncResponse(packet))
+                        .ok();
+                }
+            }
+        }
+    });
+
+    let frame_pacing_feedback_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        let client_hostname = client_hostname.clone();
+        move || {
+            let Some(receiver) = frame_pacing_feedback_receiver.as_mut() else {
+                return;
+            };
+            while is_streaming(&client_hostname) {
+                let data = match receiver.recv(STREAMING_RECV_TIMEOUT) {
+                    Ok(data) => data,
+                    Err(ConnectionError::TryAgain(_)) => continue,
+                    Err(ConnectionError::Other(_)) => return,
+                };
+                let Ok(packet) = data.get_header() else {
+                    continue;
+                };
+                if ctx.frame_pacing_state.lock().accept_frame_feedback(&packet) {
+                    ctx.frame_pacing_events_sender
+                        .try_send(FramePacingEvent::FrameFeedback(packet))
+                        .ok();
                 }
             }
         }
@@ -1544,6 +1747,7 @@ fn connection_pipeline(
     // This requests shutdown from threads
     *ctx.video_channel_sender.lock() = None;
     *ctx.haptics_sender.lock() = None;
+    *ctx.frame_pacing_timesync_sender.lock() = None;
 
     // Release stream_receive_thread without it needing SESSION_MANAGER (see flag declaration),
     // so its receive fd drops within one recv timeout even while the next connection's
@@ -1605,6 +1809,10 @@ fn connection_pipeline(
     control_receive_thread.join().ok();
     stream_receive_thread.join().ok();
     video_send_thread.join().ok();
+    frame_pacing_timesync_send_thread.join().ok();
+    frame_pacing_display_thread.join().ok();
+    frame_pacing_timesync_receive_thread.join().ok();
+    frame_pacing_feedback_thread.join().ok();
     tracking_receive_thread.join().ok();
     statistics_thread.join().ok();
     real_time_update_thread.join().ok();
@@ -1613,6 +1821,9 @@ fn connection_pipeline(
     microphone_thread.join().ok();
     lifecycle_check_thread.join().ok();
 
+    ctx.frame_pacing_state
+        .lock()
+        .end_session(frame_pacing_session_epoch);
     ctx.events_sender
         .send(ServerCoreEvent::ClientDisconnected)
         .ok();
