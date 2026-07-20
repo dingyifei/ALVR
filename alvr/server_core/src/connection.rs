@@ -880,6 +880,13 @@ fn connection_pipeline(
     } else {
         0
     };
+    // Echo the configured mode so the client can distinguish telemetry-only shadow
+    // from closed-loop active. Version 0 carries mode OFF.
+    let frame_pacing_mode = if frame_pacing_version == OXRSYS_FRAME_PACING_VERSION_1 {
+        crate::frame_pacing_mode()
+    } else {
+        alvr_packets::OXRSYS_FRAME_PACING_MODE_OFF
+    };
     ctx.frame_pacing_state
         .lock()
         .begin_session(frame_pacing_version, frame_pacing_session_epoch);
@@ -902,6 +909,7 @@ fn connection_pipeline(
             enable_hdr,
             wired,
             oxrsys_frame_pacing_version: frame_pacing_version,
+            oxrsys_frame_pacing_mode: frame_pacing_mode,
             oxrsys_frame_pacing_session_epoch: frame_pacing_session_epoch,
         },
     )

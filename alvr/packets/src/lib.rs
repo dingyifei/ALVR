@@ -25,12 +25,15 @@ pub const STATISTICS: u16 = 4;
 
 // OXRSys frame-pacing extension streams. These are negotiated independently from the base ALVR
 // protocol so v20 clients and servers never subscribe to them.
-pub const OXRSYS_FRAME_PACING_TIMESYNC: u16 = 5;
-pub const OXRSYS_FRAME_PACING_DISPLAY_TIMING: u16 = 6;
-pub const OXRSYS_FRAME_PACING_FRAME_TARGET: u16 = 7;
-pub const OXRSYS_FRAME_PACING_FRAME_FEEDBACK: u16 = 8;
+pub const OXRSYS_FRAME_PACING_TIMESYNC: u16 = 0x8000;
+pub const OXRSYS_FRAME_PACING_DISPLAY_TIMING: u16 = 0x8001;
+pub const OXRSYS_FRAME_PACING_FRAME_TARGET: u16 = 0x8002;
+pub const OXRSYS_FRAME_PACING_FRAME_FEEDBACK: u16 = 0x8003;
 
 pub const OXRSYS_FRAME_PACING_VERSION_1: u16 = 1;
+pub const OXRSYS_FRAME_PACING_MODE_OFF: u8 = 0;
+pub const OXRSYS_FRAME_PACING_MODE_SHADOW: u8 = 1;
+pub const OXRSYS_FRAME_PACING_MODE_ACTIVE: u8 = 2;
 pub const OXRSYS_FRAME_FEEDBACK_FLAG_FRESH: u32 = 0x0001;
 pub const OXRSYS_FRAME_FEEDBACK_FLAG_SLACK_VALID: u32 = 0x0002;
 
@@ -211,6 +214,7 @@ pub struct NegotiatedStreamingConfig {
     pub enable_hdr: bool,
     pub wired: bool,
     pub oxrsys_frame_pacing_version: u16,
+    pub oxrsys_frame_pacing_mode: u8,
     pub oxrsys_frame_pacing_session_epoch: u64,
 }
 
@@ -260,6 +264,9 @@ pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig>
     let wired = json::from_value(negotiated_json["wired"].clone()).unwrap_or(false);
     let oxrsys_frame_pacing_version =
         json::from_value(negotiated_json["oxrsys_frame_pacing_version"].clone()).unwrap_or(0);
+    let oxrsys_frame_pacing_mode =
+        json::from_value(negotiated_json["oxrsys_frame_pacing_mode"].clone())
+            .unwrap_or(OXRSYS_FRAME_PACING_MODE_OFF);
     let oxrsys_frame_pacing_session_epoch =
         json::from_value(negotiated_json["oxrsys_frame_pacing_session_epoch"].clone()).unwrap_or(0);
 
@@ -277,6 +284,7 @@ pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig>
             enable_hdr,
             wired,
             oxrsys_frame_pacing_version,
+            oxrsys_frame_pacing_mode,
             oxrsys_frame_pacing_session_epoch,
         },
     })
@@ -534,6 +542,10 @@ mod tests {
     #[test]
     fn protocol_20_and_legacy_capabilities_remain_compatible() {
         assert_eq!(alvr_common::protocol_id(), "20");
+        assert_eq!(OXRSYS_FRAME_PACING_TIMESYNC, 0x8000);
+        assert_eq!(OXRSYS_FRAME_PACING_DISPLAY_TIMING, 0x8001);
+        assert_eq!(OXRSYS_FRAME_PACING_FRAME_TARGET, 0x8002);
+        assert_eq!(OXRSYS_FRAME_PACING_FRAME_FEEDBACK, 0x8003);
 
         let legacy = VideoStreamingCapabilitiesLegacy {
             default_view_resolution: UVec2::new(1832, 1920),
@@ -566,6 +578,10 @@ mod tests {
         let decoded = decode_stream_config(&packet).unwrap();
 
         assert_eq!(decoded.negotiated_config.oxrsys_frame_pacing_version, 0);
+        assert_eq!(
+            decoded.negotiated_config.oxrsys_frame_pacing_mode,
+            OXRSYS_FRAME_PACING_MODE_OFF
+        );
         assert_eq!(
             decoded.negotiated_config.oxrsys_frame_pacing_session_epoch,
             0

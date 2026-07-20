@@ -277,6 +277,13 @@ pub extern "C" fn alvr_get_server_core_api_version() -> u32 {
     ALVR_SERVER_CORE_API_VERSION
 }
 
+// Must be called before alvr_initialize(). 0 = off, 1 = shadow, 2 = active.
+// Off advertises pacing version 0, keeping every client on the legacy path.
+#[no_mangle]
+pub extern "C" fn alvr_set_frame_pacing_mode(mode: u8) {
+    crate::set_frame_pacing_mode(mode);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn alvr_get_frame_pacing_capabilities(
     out_capabilities: *mut AlvrFramePacingCapabilities,

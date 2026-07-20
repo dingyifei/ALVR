@@ -47,7 +47,7 @@ use std::{
     fs::File,
     io::Write,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, SyncSender, TrySendError},
         Arc, OnceLock,
     },
@@ -58,6 +58,20 @@ use tokio::{runtime::Runtime, sync::broadcast};
 use tracking::TrackingManager;
 
 static FILESYSTEM_LAYOUT: OnceLock<afs::Layout> = OnceLock::new();
+
+// OXRSys frame-pacing mode configured by the embedding runtime before alvr_initialize().
+// OFF keeps stock behavior (version 0 is advertised, so no client ever leaves the legacy path);
+// SHADOW/ACTIVE advertise version 1. The negotiated mode byte is echoed to the client so it can
+// distinguish telemetry-only (shadow) from closed-loop frame selection (active).
+static FRAME_PACING_MODE: AtomicU8 = AtomicU8::new(alvr_packets::OXRSYS_FRAME_PACING_MODE_OFF);
+
+pub fn set_frame_pacing_mode(mode: u8) {
+    FRAME_PACING_MODE.store(mode, Ordering::Relaxed);
+}
+
+pub fn frame_pacing_mode() -> u8 {
+    FRAME_PACING_MODE.load(Ordering::Relaxed)
+}
 
 // This is lazily initialized when initializing logging or ServerCoreContext. So FILESYSTEM_LAYOUT
 // needs to be initialized first using initialize_environment().
@@ -204,7 +218,14 @@ impl ServerCoreContext {
         mpsc::Receiver<ServerCoreEvent>,
         mpsc::Receiver<FramePacingEvent>,
     ) {
-        Self::new_internal(alvr_packets::OXRSYS_FRAME_PACING_VERSION_1)
+        // OFF advertises version 0 so no client ever leaves the legacy path.
+        let supported_version = if frame_pacing_mode() == alvr_packets::OXRSYS_FRAME_PACING_MODE_OFF
+        {
+            0
+        } else {
+            alvr_packets::OXRSYS_FRAME_PACING_VERSION_1
+        };
+        Self::new_internal(supported_version)
     }
 
     fn new_internal(

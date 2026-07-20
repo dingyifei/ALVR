@@ -20,7 +20,7 @@ use alvr_graphics::{
 use alvr_packets::{
     FaceData, OxrsysFramePacingFrameFeedback, RealTimeConfig, StreamConfig,
     OXRSYS_FRAME_FEEDBACK_FLAG_FRESH, OXRSYS_FRAME_FEEDBACK_FLAG_SLACK_VALID,
-    OXRSYS_FRAME_PACING_VERSION_1,
+    OXRSYS_FRAME_PACING_MODE_ACTIVE, OXRSYS_FRAME_PACING_VERSION_1,
 };
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
@@ -55,6 +55,7 @@ pub struct ParsedStreamConfig {
     pub decoder_options: Vec<(String, MediacodecProperty)>,
     pub interaction_sources: InteractionSourcesConfig,
     pub oxrsys_frame_pacing_version: u16,
+    pub oxrsys_frame_pacing_mode: u8,
 }
 
 impl ParsedStreamConfig {
@@ -90,6 +91,7 @@ impl ParsedStreamConfig {
             decoder_options: config.settings.video.mediacodec_extra_options.clone(),
             interaction_sources: InteractionSourcesConfig::new(config),
             oxrsys_frame_pacing_version: config.negotiated_config.oxrsys_frame_pacing_version,
+            oxrsys_frame_pacing_mode: config.negotiated_config.oxrsys_frame_pacing_mode,
         }
     }
 }
@@ -369,9 +371,14 @@ impl StreamContext {
     ) -> (ProjectionLayerBuilder, Duration) {
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
         let display_period_ns = frame_interval.as_nanos() as u64;
+        // pacing_enabled: version 1 negotiated — report telemetry (shadow and active).
+        // active_latch: mode is active — additionally drive target-aware frame selection
+        // and the adaptive acquire deadline. Shadow keeps the legacy dequeue path.
         let pacing_enabled = self.config.oxrsys_frame_pacing_version
             == OXRSYS_FRAME_PACING_VERSION_1
             && pacing_display_time_ns.is_some();
+        let active_latch = pacing_enabled
+            && self.config.oxrsys_frame_pacing_mode == OXRSYS_FRAME_PACING_MODE_ACTIVE;
         self.frame_loop_start_ns = pacing_enabled
             .then(client_monotonic_now_ns)
             .unwrap_or_default();
@@ -383,8 +390,7 @@ impl StreamContext {
             );
         let mut frame_result = None;
         if let Some((_, source)) = &mut self.decoder {
-            if let Some(display_time_ns) = pacing_enabled.then_some(pacing_display_time_ns.unwrap())
-            {
+            if let Some(display_time_ns) = active_latch.then_some(pacing_display_time_ns.unwrap()) {
                 let core_context = Arc::clone(&self.core_context);
                 frame_result =
                     source.get_frame_for_display(display_time_ns, display_period_ns, |timestamp| {
